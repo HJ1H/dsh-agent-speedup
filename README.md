@@ -53,7 +53,7 @@ Full method, sample sizes, and the findings that argue against this plugin:
 dsh plugin --profile web add dsh-agent-speedup
 ```
 
-Node 22+, dsh 0.2.x, `pnpm` on PATH (Windows: pnpm 10 — pnpm 12 fails its store lock on some setups).
+Node 22+, dsh 0.2.2-rc.3+ (`@deepseek-ai/dsh-tools` >=0.2.2-rc.3, batch `ctx.tools.execute` API), `pnpm` on PATH (Windows: pnpm 10 — pnpm 12 fails its store lock on some setups). On 0.3.1 and earlier with dsh-tools 0.2.2-rc.3, prefetch used the removed single-call API and crashed the host on unhandled rejection — upgrade to >=0.3.2.
 
 The bundled `cordis.patch.yml` activates caching and prefetch immediately. Shell concurrency is
 **off by default** — see the safety note below.

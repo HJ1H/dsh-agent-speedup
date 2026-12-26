@@ -57,6 +57,25 @@ const isDispatch = (v) => typeof v === "string" && v.startsWith("DISPATCH#");
 /** 解析并填充 Config 默认值，模拟 loader 行为 */
 const cfgOf = (patch = {}) => Config.parse(patch);
 
+/**
+ * 按 dsh-tools >=0.2.2-rc.3 的真实契约模拟 ctx.tools.execute：
+ *  - 入参必须是 ToolBatchInput（含 calls 数组），否则模拟 pipeline.js:33 抛 ToolBatchExecutionError
+ *  - block.arguments 为 JSON 字符串，block.id 映射为 callId
+ *  - 返回 ToolBatchResult { results: [{ callId, result }], additionalContexts, concluded }
+ */
+const batchExecuteMock = (fn) => async (input) => {
+  if (!Array.isArray(input?.calls)) {
+    throw new Error("ToolBatchExecutionError: TypeError: Cannot read properties of undefined (reading 'map')");
+  }
+  const results = [];
+  for (const block of input.calls) {
+    const args = JSON.parse(block.arguments);
+    const result = await fn(args, block, input);
+    results.push({ callId: block.id, result });
+  }
+  return { results, additionalContexts: [], concluded: false };
+};
+
 describe("纯函数", () => {
   test("keyOf 对路径做分隔符规范化（相同文件的两种写法同键）", () => {
     const a = keyOf("read", { file_path: "bench\\fixture\\a.js" });
@@ -377,7 +396,7 @@ describe("推测预取", () => {
   test("speculate=false 时不预取", async () => {
     const ctx = makeCtx();
     let launched = 0;
-    ctx.tools.execute = async () => { launched++; return { content: [] }; };
+    ctx.tools.execute = batchExecuteMock(async () => { launched++; return { content: [] }; });
     apply(ctx, cfgOf({ speculate: false }));
     await ctx.fire("tools/post-execute", { name: "glob" }, { files: ["bench/a.js"] });
     assert.equal(launched, 0);
@@ -386,7 +405,7 @@ describe("推测预取", () => {
   test("speculate=true 时对 glob 结果发起同族预取", async () => {
     const ctx = makeCtx();
     const launchedTools = [];
-    ctx.tools.execute = async ({ name }) => { launchedTools.push(name); return { content: [{ type: "text", text: "x" }] }; };
+    ctx.tools.execute = batchExecuteMock(async (_, block) => { launchedTools.push(block.name); return { content: [{ type: "text", text: "x" }] }; });
     apply(ctx, cfgOf({ speculate: true, prefetchN: 2 }));
     await ctx.fire("tools/post-execute", { name: "glob" }, { files: ["bench/a.js", "bench/b.js", "bench/c.js"] });
     await new Promise((r) => setTimeout(r, 20));
@@ -397,7 +416,7 @@ describe("推测预取", () => {
   test("speculateRootPrefix 阻止范围外预取", async () => {
     const ctx = makeCtx();
     const launched = [];
-    ctx.tools.execute = async ({ arguments: a }) => { launched.push(a.file_path); return { content: [] }; };
+    ctx.tools.execute = batchExecuteMock(async (a) => { launched.push(a.file_path); return { content: [] }; });
     apply(ctx, cfgOf({ speculate: true, speculateRootPrefix: "bench/fixture/" }));
     await ctx.fire("tools/post-execute", { name: "glob" }, { files: ["node_modules/x.js", "bench/fixture/ok.js"] });
     await new Promise((r) => setTimeout(r, 20));
@@ -411,11 +430,11 @@ describe("推测预取", () => {
     let dispatches = 0;
     let release;
     const gate = new Promise((r) => { release = r; });
-    ctx.tools.execute = async () => {
+    ctx.tools.execute = batchExecuteMock(async () => {
       dispatches++;
       await gate;
       return { content: [{ type: "text", text: "prefetched" }] };
-    };
+    });
     apply(ctx, cfgOf({ speculate: true }));
 
     // 触发预取（不等待它完成）
@@ -445,20 +464,26 @@ describe("推测预取", () => {
     let dispatches = 0;
     let settled = 0;
 
-    // 模拟 dsh：registry 的 execute 会穿过 tools/execute waterfall。
+    // 模拟 dsh 批处理 execute：对每个 block 穿过 tools/execute waterfall（含 callId 与解析后的 arguments）。
     // 关键时序——真实 dsh 的 prepareExecution 是异步的，处理器在 prefetch()
     // 完成 inflight.set 之后才被调用。若同步回调，处理器查表时 inflight 还是空的，
     // 死锁就复现不出来（这个 mock 曾经因此让回归测试形同虚设）。
-    ctx.tools.execute = async (exec) => {
+    ctx.tools.execute = async (input) => {
+      assert.ok(Array.isArray(input?.calls), "预取必须投递批处理形状 { calls: [...] }");
       await new Promise((r) => setImmediate(r));
       const handler = handlers.get("tools/execute")[0];
-      const out = await handler(exec, async () => {
-        dispatches++;
-        await new Promise((r) => setTimeout(r, 5));
-        return { content: [{ type: "text", text: "body" }] };
-      });
-      settled++;
-      return out;
+      const results = [];
+      for (const block of input.calls) {
+        const exec = { name: block.name, callId: block.id, arguments: JSON.parse(block.arguments) };
+        const out = await handler(exec, async () => {
+          dispatches++;
+          await new Promise((r) => setTimeout(r, 5));
+          return { content: [{ type: "text", text: "body" }] };
+        });
+        results.push({ callId: block.id, result: out });
+        settled++;
+      }
+      return { results, additionalContexts: [], concluded: false };
     };
     apply(ctx, cfgOf({ speculate: true, readonlyTools: ["read"] }));
 
@@ -471,5 +496,93 @@ describe("推测预取", () => {
     }
     assert.equal(settled, 1, "预取 dispatch 自等待：inflight 查表必须放过自发的 spec- 调用");
     assert.equal(dispatches, 1, "预取应恰好真实 dispatch 一次");
+  });
+
+  // Issue #1：dsh-tools 0.2.2-rc.3 上 glob 触发预取导致宿主 exit 1
+  test("Issue #1 回归：按 0.2.2-rc.3 批契约投递预取，结果入缓存且不写会话日志", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "dsh-issue1-"));
+    const file = join(dir, "a.js");
+    try {
+      writeFileSync(file, "prefetched-body");
+      const ctx = makeCtx();
+      const captured = [];
+      ctx.tools.execute = async (input) => {
+        captured.push(input);
+        // 严格复刻 pipeline.js:33：input.calls 不存在时直接抛错
+        if (!Array.isArray(input?.calls)) {
+          throw new Error("ToolBatchExecutionError: Cannot read properties of undefined (reading 'map')");
+        }
+        const results = input.calls.map((block) => ({
+          callId: block.id,
+          result: {
+            isError: false,
+            content: [{ type: "text", text: "prefetched-body" }],
+            value: "prefetched-body",
+          },
+        }));
+        return { results, additionalContexts: [], concluded: false };
+      };
+      apply(ctx, cfgOf({ speculate: true }));
+
+      const fakeAgent = { session: { id: "s1", append() { throw new Error("预取不得写 session"); } } };
+      await ctx.fire("tools/post-execute", { name: "glob", agent: fakeAgent, rootCallId: "root-1" }, { files: [file] });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(captured.length, 1, "glob 后应恰好发起一次批处理预取");
+      const input = captured[0];
+      assert.ok(Array.isArray(input.calls) && input.calls.length === 1);
+      assert.equal(input.calls[0].name, "read");
+      assert.ok(input.calls[0].id.startsWith("spec-"));
+      assert.deepEqual(JSON.parse(input.calls[0].arguments), { file_path: normPath(file) });
+      assert.equal(input.log, undefined, "预取绝不能传 log（否则污染 transcript）");
+      assert.equal(input.agent, fakeAgent, "应透传 agent 以解析 session 工作目录与沙箱");
+      assert.ok(input.signal instanceof AbortSignal);
+      assert.ok(!("rootCallId" in input), "批输入不含 rootCallId");
+
+      // 预取结果已写入缓存：随后的真实 read 直接命中，不再真实 dispatch
+      const real = await ctx.fire("tools/execute", { name: "read", arguments: { file_path: file } });
+      assert.equal(real.nextCalls, 0, "预取成功后真实 read 应命中缓存");
+      assert.equal(real.result.value, "prefetched-body");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Issue #1 回归：预取 Promise reject 绝不产生 unhandledRejection，合并的真实 read 回退正常执行", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      // 场景 A：立即 reject（如旧调用形状被 pipeline 拒绝）
+      const ctxA = makeCtx();
+      ctxA.tools.execute = () => Promise.reject(new Error("ToolBatchExecutionError: Cannot read properties of undefined (reading 'map')"));
+      apply(ctxA, cfgOf({ speculate: true }));
+      await ctxA.fire("tools/post-execute", { name: "glob" }, { files: ["bench/fixture/a.js"] });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(unhandled.length, 0, "立即 reject 不得变成 unhandledRejection");
+
+      // 场景 B：预取在途，真实 read 合并等待；随后预取 reject，真实 read 必须回退真实派发并成功
+      const ctxB = makeCtx();
+      let rejectPrefetch;
+      ctxB.tools.execute = () => new Promise((_, rej) => { rejectPrefetch = rej; });
+      apply(ctxB, cfgOf({ speculate: true }));
+      await ctxB.fire("tools/post-execute", { name: "glob" }, { files: ["bench/fixture/b.js"] });
+      await new Promise((r) => setTimeout(r, 10));
+
+      const execHandler = ctxB.__handlers.get("tools/execute")[0];
+      let realDispatches = 0;
+      const pendingReal = execHandler(
+        { name: "read", arguments: { file_path: "bench/fixture/b.js" } },
+        async () => { realDispatches++; return { isError: false, content: [{ type: "text", text: "real-body" }] }; },
+      );
+      rejectPrefetch(new Error("ToolBatchExecutionError: host pipeline failure"));
+      const realOut = await pendingReal;
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(realDispatches, 1, "预取失败后合并的真实调用应回退真实 dispatch 一次");
+      assert.equal(realOut?.content?.[0]?.text, "real-body");
+      assert.equal(unhandled.length, 0, "全程不得产生 unhandledRejection");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
